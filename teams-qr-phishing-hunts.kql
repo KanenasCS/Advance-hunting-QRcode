@@ -1,0 +1,507 @@
+// =====================================================================
+// Teams QR code phishing: hunting pack for Microsoft Defender XDR
+// Draft v0.5, 2026-11-30
+//
+// Run each block on its own in Advanced hunting. Every block is
+// self-contained. Start with the five CHECK blocks. They tell you
+// whether the data exists in your tenant before any hunt can be trusted.
+//
+// Tables used
+//   MessageUrlInfo             URLs in Teams messages (Defender for Office 365)
+//   MessageEvents              Teams message metadata at delivery
+//   MessagePostDeliveryEvents  ZAP and manual actions on Teams messages
+//   EmailUrlInfo               URLs in email (used for cross-channel checks)
+//   EntraIdSignInEvents        Entra sign-ins (needs Entra ID P2)
+//   IdentityInfo               Directory accounts (used to find your own domains)
+//
+// Changes in v0.2
+//   1. MessageUrlInfo can differ between tenants. In the test tenant
+//      (getschema, 2026-11-30) it has UrlLocation and has no ThreatTypes
+//      column. The Learn schema page listed the opposite on 2026-11-19.
+//      Both columns are now read with column_ifexists, so every block
+//      runs on either shape.
+//   2. The verdict used by the hunts is the URL verdict when the column
+//      exists, and the message verdict (MessageEvents.ThreatTypes) when
+//      it does not.
+//   3. Hunt 4 was rebuilt on that combined verdict.
+//   4. Hunt 7 uses a sliding one-hour window in place of clock-hour bins.
+//   5. New CHECK D counts rows per table.
+//
+// Changes in v0.3
+//   1. Hunts 2 and 7 no longer need a hand-typed domain list. They learn
+//      the internal domains from senders in internal threads. A first live
+//      run showed why: an organisation can send from several domains, and
+//      a list that misses one turns internal senders into "outside" hits.
+//   2. New CHECK E lists the learned domains for review.
+//
+// Changes in v0.4
+//   1. Hunt 3 ranks QR domains by how rarely they appear as ordinary links.
+//      Before, a domain was hidden once it appeared as one ordinary link.
+//      On live data, two ordinary emails in 30 days were enough to hide a
+//      QR domain, so the hunt returned nothing.
+//   2. Hunts 2 and 7 accept NeverInternalDomains, for domains that sit in
+//      internal threads and are not yours.
+//
+// Changes in v0.5
+//   1. Hunts 2 and 7 take the internal domains from the directory
+//      (IdentityInfo): every domain a member account uses. Live data showed
+//      that guests post in threads with IsExternalThread == false and carry
+//      SenderType "User", so MessageEvents alone cannot tell a guest from a
+//      member. The learned list of v0.3 remains as a fallback.
+//   2. Hunt 2 shows SenderType and InExternalThread.
+//   3. CHECK E shows sender type and the directory verdict per domain.
+//
+// Known unknowns, to confirm with the CHECK blocks
+//   1. Whether clean QR URLs are logged, or only detections.
+//   2. The value ThreatTypes holds for a clean message is not documented.
+//      Hunt 4 assumes "empty means clean".
+//   3. Whether a sender from another tenant (not a guest) shows up with
+//      IsExternalThread == true and which SenderType. An external sender
+//      test answers it.
+//
+// Answered on live data, 2026-11-30
+//   - UrlLocation holds "QRCode" for QR URLs and "Body" for ordinary links.
+//   - QR URLs are logged for messages with no verdict.
+//   - The MessageUrlInfo timestamp equals the MessageEvents timestamp.
+//   - A pasted image leaves its own link as a "Body" row on a skype.com host.
+//   - RecipientDetails holds RecipientSmtpAddress and RecipientObjectId.
+//   - Guests post in threads with IsExternalThread == false, as SenderType
+//     "User". Apps show SenderType "Applications".
+//
+// Status: all seven hunts ran without error on one live tenant (v0.2).
+// Positive results are proven for Hunt 1 only. See the PoC notes.
+// =====================================================================
+
+
+// ===== CHECK A: which columns does MessageUrlInfo have? =====
+// Look for UrlLocation and ThreatTypes.
+MessageUrlInfo
+| getschema
+| project ColumnName, ColumnType
+
+
+// ===== CHECK B: which UrlLocation and ThreatTypes values exist? =====
+// Expect a row with UrlLocation == "QRCode" if QR URLs are logged.
+// No rows at all means the table is empty for the last 30 days. Run CHECK D.
+MessageUrlInfo
+| where Timestamp > ago(30d)
+| extend UrlLocation = tostring(column_ifexists("UrlLocation", "COLUMN MISSING")),
+         UrlThreatTypes = tostring(column_ifexists("ThreatTypes", "COLUMN MISSING"))
+| summarize Rows = count(), Messages = dcount(TeamsMessageId), FirstSeen = min(Timestamp), LastSeen = max(Timestamp)
+    by UrlLocation, UrlThreatTypes
+| sort by Rows desc
+
+
+// ===== CHECK C: do QR messages have a matching MessageEvents row? =====
+// MessageEvents covers all external conversations, and internal messages that
+// contain URLs. Whether a QR image alone counts as "contains a URL" is not
+// documented. A high Missing count means sender and recipient data is absent
+// for those messages and hunts 2, 6 and 7 will under-report.
+let lookback = 14d;
+MessageUrlInfo
+| where Timestamp > ago(lookback)
+| extend UrlLocation = tostring(column_ifexists("UrlLocation", ""))
+| where UrlLocation =~ "QRCode"
+| summarize by TeamsMessageId
+| join kind=leftouter (
+    MessageEvents
+    | where Timestamp > ago(lookback + 1d)
+    | summarize by TeamsMessageId
+    | extend HasMessageEvent = true
+  ) on TeamsMessageId
+| summarize QrMessages = count(),
+            WithMessageEvent = countif(HasMessageEvent == true),
+            Missing = countif(isnull(HasMessageEvent))
+
+
+// ===== CHECK D: is the data flowing at all? =====
+// Row count per table for the last 30 days. A table that is missing from
+// the result has no rows. If MessageEvents and MessageUrlInfo are both
+// empty, no hunt in this pack can return anything in this tenant.
+let lookback = 30d;
+union
+  (MessageEvents | where Timestamp > ago(lookback) | summarize Rows = count(), LastSeen = max(Timestamp) | extend TableName = "MessageEvents"),
+  (MessageUrlInfo | where Timestamp > ago(lookback) | summarize Rows = count(), LastSeen = max(Timestamp) | extend TableName = "MessageUrlInfo"),
+  (MessagePostDeliveryEvents | where Timestamp > ago(lookback) | summarize Rows = count(), LastSeen = max(Timestamp) | extend TableName = "MessagePostDeliveryEvents"),
+  (EmailUrlInfo | where Timestamp > ago(lookback) | summarize Rows = count(), LastSeen = max(Timestamp) | extend TableName = "EmailUrlInfo"),
+  (EntraIdSignInEvents | where Timestamp > ago(lookback) | summarize Rows = count(), LastSeen = max(Timestamp) | extend TableName = "EntraIdSignInEvents")
+| project TableName, Rows, LastSeen
+| sort by TableName asc
+
+
+// ===== CHECK E: which sender domains do Hunts 2 and 7 treat as internal? =====
+// One row per sender domain and sender type seen in internal threads.
+// Internal == true means a member account in the directory uses the domain.
+// A guest domain shows false. That is correct: a guest sits in an internal
+// thread and is still an outside sender. If one of your own domains shows
+// false, add it to ExtraInternalDomains in Hunts 2 and 7. If a domain that
+// is not yours shows true, add it to NeverInternalDomains.
+let DirectoryDomains = toscalar(
+    union isfuzzy=true
+      (datatable(Domain:string)[]),
+      (IdentityInfo
+       | where Timestamp > ago(14d)
+       | where isnotempty(AccountUpn) and AccountUpn !contains "#EXT#"
+       | extend Domains = pack_array(tolower(tostring(split(AccountUpn, "@")[1])),
+                                     tolower(tostring(split(EmailAddress, "@")[1])))
+       | mv-expand Domain = Domains to typeof(string)
+       | project Domain)
+    | where isnotempty(Domain)
+    | summarize make_set(Domain, 1000));
+MessageEvents
+| where Timestamp > ago(30d)
+| where IsExternalThread == false
+| extend SenderDomain = tolower(tostring(split(SenderEmailAddress, "@")[1]))
+| where isnotempty(SenderDomain)
+| summarize Senders = dcount(SenderEmailAddress), Messages = count() by SenderDomain, SenderType
+| extend Internal = SenderDomain in (DirectoryDomains),
+         DirectoryDomainCount = array_length(DirectoryDomains)
+| sort by Senders desc
+
+
+// ===== HUNT 1: inventory of every QR code URL seen in Teams =====
+// Baseline view. Read this first to learn what normal looks like
+// (MFA enrolment, Wi-Fi onboarding, event sign-up and so on).
+let lookback = 14d;
+let QrUrls =
+    MessageUrlInfo
+    | where Timestamp > ago(lookback)
+    | extend UrlLocation = tostring(column_ifexists("UrlLocation", "")),
+             UrlThreatTypes = tostring(column_ifexists("ThreatTypes", ""))
+    | where UrlLocation =~ "QRCode"
+    | project QrTime = Timestamp, TeamsMessageId, Url, UrlDomain = tolower(UrlDomain), UrlThreatTypes;
+let Msg =
+    MessageEvents
+    | where Timestamp > ago(lookback + 1d)
+    | summarize arg_max(Timestamp, *) by TeamsMessageId
+    | project TeamsMessageId, MsgTime = Timestamp, SenderEmailAddress = tolower(SenderEmailAddress),
+              SenderDisplayName, SenderType, IsExternalThread, ThreadId, GroupName,
+              DeliveryAction, MsgThreatTypes = ThreatTypes, SafetyTip, RecipientDetails;
+QrUrls
+| join kind=leftouter Msg on TeamsMessageId
+| extend SenderDomain = tostring(split(SenderEmailAddress, "@")[1]),
+         RecipientCount = array_length(RecipientDetails),
+         Verdict = iff(isnotempty(UrlThreatTypes), UrlThreatTypes, MsgThreatTypes)
+| project QrTime, MsgTime, SenderEmailAddress, SenderDomain, SenderDisplayName, SenderType,
+          IsExternalThread, GroupName, ThreadId, Url, UrlDomain, Verdict,
+          DeliveryAction, SafetyTip, RecipientCount, TeamsMessageId
+| sort by QrTime desc
+
+
+// ===== HUNT 2: QR codes sent by senders outside your domains =====
+// Highest-signal slice. An outside sender has little reason to send staff a
+// QR code in chat. Outside means: the sender's domain is not used by any
+// member account. Guests and apps count as outside. SenderType shows which
+// is which. InExternalThread is 0 for a guest posting in an internal thread.
+// LureName flags help desk style display names, a common Teams social
+// engineering pretext.
+let lookback = 14d;
+let ExtraInternalDomains = dynamic([]);   // OPTIONAL: your own domains that CHECK E shows as not internal, lower case
+let NeverInternalDomains = dynamic([]);   // OPTIONAL: domains CHECK E shows as internal that are not yours, lower case
+// Internal domains come from the directory: every domain a member account
+// uses in its sign-in name or mail address. Guest accounts carry #EXT# in
+// the sign-in name and are left out.
+let DirectoryDomains = toscalar(
+    union isfuzzy=true
+      (datatable(Domain:string)[]),
+      (IdentityInfo
+       | where Timestamp > ago(14d)
+       | where isnotempty(AccountUpn) and AccountUpn !contains "#EXT#"
+       | extend Domains = pack_array(tolower(tostring(split(AccountUpn, "@")[1])),
+                                     tolower(tostring(split(EmailAddress, "@")[1])))
+       | mv-expand Domain = Domains to typeof(string)
+       | project Domain)
+    | where isnotempty(Domain)
+    | summarize make_set(Domain, 1000));
+// Fallback when the directory table is empty or missing: domains used by at
+// least MinSenders people (not apps) in internal threads. This fallback
+// also learns guest domains, so review CHECK E when it is in use.
+let MinSenders = 3;
+let LearnedDomains = toscalar(
+    MessageEvents
+    | where Timestamp > ago(30d)
+    | where IsExternalThread == false and SenderType =~ "User"
+    | extend SenderDomain = tolower(tostring(split(SenderEmailAddress, "@")[1]))
+    | where isnotempty(SenderDomain)
+    | summarize Senders = dcount(SenderEmailAddress) by SenderDomain
+    | where Senders >= MinSenders
+    | summarize make_set(SenderDomain, 1000));
+let BaseDomains = iff(array_length(DirectoryDomains) > 0, DirectoryDomains, coalesce(LearnedDomains, dynamic([])));
+let InternalDomains = set_difference(set_union(BaseDomains, ExtraInternalDomains), NeverInternalDomains);
+let LureWords = dynamic(["help desk", "helpdesk", "it support", "service desk", "security", "microsoft", "admin"]);
+let QrUrls =
+    MessageUrlInfo
+    | where Timestamp > ago(lookback)
+    | extend UrlLocation = tostring(column_ifexists("UrlLocation", "")),
+             UrlThreatTypes = tostring(column_ifexists("ThreatTypes", ""))
+    | where UrlLocation =~ "QRCode"
+    | project QrTime = Timestamp, TeamsMessageId, Url, UrlDomain = tolower(UrlDomain), UrlThreatTypes;
+let Msg =
+    MessageEvents
+    | where Timestamp > ago(lookback + 1d)
+    | summarize arg_max(Timestamp, *) by TeamsMessageId
+    | project TeamsMessageId, MsgTime = Timestamp, SenderEmailAddress = tolower(SenderEmailAddress),
+              SenderDisplayName, SenderType, IsExternalThread, ThreadId, MsgThreatTypes = ThreatTypes, RecipientDetails;
+QrUrls
+| join kind=inner Msg on TeamsMessageId
+| extend SenderDomain = tostring(split(SenderEmailAddress, "@")[1]),
+         Verdict = iff(isnotempty(UrlThreatTypes), UrlThreatTypes, MsgThreatTypes)
+| where SenderDomain !in (InternalDomains)
+| mv-expand Recipient = RecipientDetails
+| extend RecipientUpn = tolower(tostring(Recipient.RecipientSmtpAddress))
+| summarize RecipientCount = dcount(RecipientUpn),
+            Recipients = make_set(RecipientUpn, 50),
+            Messages = dcount(TeamsMessageId),
+            FirstSeen = min(MsgTime),
+            LastSeen = max(MsgTime),
+            SampleUrl = take_any(Url),
+            Verdicts = make_set_if(Verdict, isnotempty(Verdict), 10),
+            InExternalThread = max(toint(IsExternalThread))
+    by SenderEmailAddress, SenderDomain, SenderDisplayName, SenderType, UrlDomain
+| extend LureName = SenderDisplayName has_any (LureWords)
+| sort by LureName desc, RecipientCount desc
+
+
+// ===== HUNT 3: QR domains that are rare everywhere else =====
+// A domain that shows up inside a QR code and almost never as an ordinary
+// link in Teams or email deserves a look. Legitimate QR targets usually
+// also appear as ordinary links. OrdinaryUses counts the messages and
+// emails that carried the domain as a normal link during the baseline.
+// The lowest numbers are the most interesting. 0 means never seen.
+let lookback = 14d;
+let baseline = 30d;
+let MaxOrdinaryUses = 5;   // return QR domains with this many ordinary uses or fewer
+let QrUrls =
+    MessageUrlInfo
+    | where Timestamp > ago(lookback)
+    | extend UrlLocation = tostring(column_ifexists("UrlLocation", ""))
+    | where UrlLocation =~ "QRCode"
+    | project QrTime = Timestamp, TeamsMessageId, Url, UrlDomain = tolower(UrlDomain);
+let TeamsOrdinary =
+    MessageUrlInfo
+    | where Timestamp > ago(baseline)
+    | extend UrlLocation = tostring(column_ifexists("UrlLocation", ""))
+    | where UrlLocation !~ "QRCode"
+    | summarize TeamsOrdinaryMessages = dcount(TeamsMessageId) by UrlDomain = tolower(UrlDomain);
+let EmailOrdinary =
+    EmailUrlInfo
+    | where Timestamp > ago(baseline)
+    | where UrlLocation !~ "QRCode"
+    | summarize EmailOrdinaryMessages = dcount(NetworkMessageId) by UrlDomain = tolower(UrlDomain);
+QrUrls
+| summarize QrMessages = dcount(TeamsMessageId),
+            FirstSeen = min(QrTime),
+            LastSeen = max(QrTime),
+            SampleUrl = take_any(Url)
+    by UrlDomain
+| join kind=leftouter TeamsOrdinary on UrlDomain
+| join kind=leftouter EmailOrdinary on UrlDomain
+| extend TeamsOrdinaryMessages = coalesce(TeamsOrdinaryMessages, 0),
+         EmailOrdinaryMessages = coalesce(EmailOrdinaryMessages, 0)
+| extend OrdinaryUses = TeamsOrdinaryMessages + EmailOrdinaryMessages
+| where OrdinaryUses <= MaxOrdinaryUses
+| project UrlDomain, OrdinaryUses, TeamsOrdinaryMessages, EmailOrdinaryMessages, QrMessages, FirstSeen, LastSeen, SampleUrl
+| sort by OrdinaryUses asc, FirstSeen desc
+
+
+// ===== HUNT 4: QR message has a threat verdict but was never actioned =====
+// Finds malicious QR messages that stayed visible: a verdict exists and
+// there is no ZAP or manual remediation record. The verdict is the URL
+// verdict where MessageUrlInfo has one, and the message verdict otherwise.
+// Assumes an empty ThreatTypes means clean.
+let lookback = 14d;
+let QrUrls =
+    MessageUrlInfo
+    | where Timestamp > ago(lookback)
+    | extend UrlLocation = tostring(column_ifexists("UrlLocation", "")),
+             UrlThreatTypes = tostring(column_ifexists("ThreatTypes", ""))
+    | where UrlLocation =~ "QRCode"
+    | project QrTime = Timestamp, TeamsMessageId, Url, UrlDomain = tolower(UrlDomain), UrlThreatTypes;
+let Msg =
+    MessageEvents
+    | where Timestamp > ago(lookback + 1d)
+    | summarize arg_max(Timestamp, *) by TeamsMessageId
+    | project TeamsMessageId, MsgTime = Timestamp, SenderEmailAddress = tolower(SenderEmailAddress),
+              SenderDisplayName, IsExternalThread, IsOwnedThread, DeliveryAction, SafetyTip,
+              MsgThreatTypes = ThreatTypes, RecipientDetails;
+let PostDelivery =
+    MessagePostDeliveryEvents
+    | where Timestamp > ago(lookback + 1d)
+    | summarize arg_max(Timestamp, *) by TeamsMessageId
+    | project TeamsMessageId, PostTime = Timestamp, PostAction = Action, PostActionType = ActionType,
+              PostActionResult = ActionResult, LatestDeliveryLocation;
+QrUrls
+| join kind=leftouter Msg on TeamsMessageId
+| extend Verdict = iff(isnotempty(UrlThreatTypes), UrlThreatTypes, MsgThreatTypes)
+| where isnotempty(Verdict)
+| join kind=leftouter PostDelivery on TeamsMessageId
+| where isempty(PostAction)
+| extend RecipientCount = array_length(RecipientDetails)
+| project QrTime, MsgTime, SenderEmailAddress, SenderDisplayName, IsExternalThread, IsOwnedThread,
+          Url, UrlDomain, Verdict, DeliveryAction, SafetyTip, RecipientCount, TeamsMessageId
+| sort by QrTime desc
+
+
+// ===== HUNT 5: same QR domain in Teams and in email =====
+// A campaign that uses both channels. EmailUrlInfo documents
+// UrlLocation == "QRCode" for email.
+let lookback = 14d;
+let TeamsQr =
+    MessageUrlInfo
+    | where Timestamp > ago(lookback)
+    | extend UrlLocation = tostring(column_ifexists("UrlLocation", ""))
+    | where UrlLocation =~ "QRCode"
+    | summarize TeamsMessages = dcount(TeamsMessageId),
+                TeamsFirstSeen = min(Timestamp),
+                TeamsSampleUrl = take_any(Url)
+        by UrlDomain = tolower(UrlDomain);
+let EmailQr =
+    EmailUrlInfo
+    | where Timestamp > ago(lookback)
+    | where UrlLocation =~ "QRCode"
+    | summarize Emails = dcount(NetworkMessageId),
+                EmailFirstSeen = min(Timestamp),
+                EmailSampleUrl = take_any(Url)
+        by UrlDomain = tolower(UrlDomain);
+TeamsQr
+| join kind=inner EmailQr on UrlDomain
+| extend FirstChannel = iff(TeamsFirstSeen < EmailFirstSeen, "Teams", "Email")
+| project UrlDomain, FirstChannel, TeamsFirstSeen, EmailFirstSeen, TeamsMessages, Emails, TeamsSampleUrl, EmailSampleUrl
+| sort by TeamsFirstSeen desc
+
+
+// ===== HUNT 6: recipient signs in from a new IP on an unmanaged device after the QR message =====
+// A QR code is scanned with a phone, usually outside Safe Links, so there is
+// no click record to follow. The follow-on evidence is the sign-in. This
+// looks for a successful sign-in by a recipient within `window` of the
+// message, from a device that is not managed, on an IP the user had never
+// used before the message arrived.
+// If the query hits result or time limits, shorten lookback.
+let lookback = 7d;     // QR messages to examine
+let history = 21d;     // sign-in history used to judge whether an IP is new
+let window = 6h;       // how long after the message a sign-in counts
+let QrUrls =
+    MessageUrlInfo
+    | where Timestamp > ago(lookback)
+    | extend UrlLocation = tostring(column_ifexists("UrlLocation", ""))
+    | where UrlLocation =~ "QRCode"
+    | project QrTime = Timestamp, TeamsMessageId, Url, UrlDomain = tolower(UrlDomain);
+let Msg =
+    MessageEvents
+    | where Timestamp > ago(lookback + 1d)
+    | summarize arg_max(Timestamp, *) by TeamsMessageId
+    | project TeamsMessageId, MsgTime = Timestamp, SenderEmailAddress = tolower(SenderEmailAddress),
+              IsExternalThread, RecipientDetails;
+let QrRecipients =
+    QrUrls
+    | join kind=inner Msg on TeamsMessageId
+    | mv-expand Recipient = RecipientDetails
+    | extend AccountObjectId = tostring(Recipient.RecipientObjectId),
+             RecipientUpn = tolower(tostring(Recipient.RecipientSmtpAddress))
+    | where isnotempty(AccountObjectId)
+    | project MsgTime, TeamsMessageId, Url, UrlDomain, SenderEmailAddress,
+              IsExternalThread, AccountObjectId, RecipientUpn;
+let Targets = QrRecipients | distinct AccountObjectId;
+let SignIns =
+    EntraIdSignInEvents
+    | where Timestamp > ago(lookback + history)
+    | where ErrorCode == 0
+    | where AccountObjectId in (Targets)
+    | project SignInTime = Timestamp, AccountObjectId, IPAddress, Country, Application,
+              UserAgent, OSPlatform, IsManaged, IsCompliant, RiskLevelDuringSignIn;
+let IpFirstSeen =
+    SignIns
+    | summarize IpFirstSeen = min(SignInTime) by AccountObjectId, IPAddress;
+QrRecipients
+| join kind=inner SignIns on AccountObjectId
+| where SignInTime between (MsgTime .. (MsgTime + window))
+| where isnull(IsManaged) or IsManaged == 0
+| join kind=inner IpFirstSeen on AccountObjectId, IPAddress
+| where IpFirstSeen >= MsgTime
+| summarize SignInCount = count(),
+            FirstSignIn = min(SignInTime),
+            Apps = make_set(Application, 10),
+            Countries = make_set(Country, 5),
+            Platforms = make_set(OSPlatform, 5),
+            UserAgents = make_set(UserAgent, 5),
+            MaxRisk = max(RiskLevelDuringSignIn)
+    by RecipientUpn, AccountObjectId, IPAddress, MsgTime, SenderEmailAddress, IsExternalThread,
+       UrlDomain, Url, TeamsMessageId
+| extend MinutesAfterMessage = datetime_diff("minute", FirstSignIn, MsgTime)
+| sort by MinutesAfterMessage asc
+
+
+// ===== HUNT 7: internal account posts QR codes into many threads within one hour =====
+// A compromised internal account used to spread the lure. One QR in one
+// chat is normal. The same sender pushing QR codes into several threads
+// within an hour is not. The window slides: it starts at each QR message
+// the sender posted and runs for `burst`. The busiest window per sender
+// and day is returned.
+let lookback = 14d;
+let burst = 1h;
+let ExtraInternalDomains = dynamic([]);   // OPTIONAL: your own domains that CHECK E shows as not internal, lower case
+let NeverInternalDomains = dynamic([]);   // OPTIONAL: domains CHECK E shows as internal that are not yours, lower case
+// Internal domains come from the directory: every domain a member account
+// uses in its sign-in name or mail address. Guest accounts carry #EXT# in
+// the sign-in name and are left out.
+let DirectoryDomains = toscalar(
+    union isfuzzy=true
+      (datatable(Domain:string)[]),
+      (IdentityInfo
+       | where Timestamp > ago(14d)
+       | where isnotempty(AccountUpn) and AccountUpn !contains "#EXT#"
+       | extend Domains = pack_array(tolower(tostring(split(AccountUpn, "@")[1])),
+                                     tolower(tostring(split(EmailAddress, "@")[1])))
+       | mv-expand Domain = Domains to typeof(string)
+       | project Domain)
+    | where isnotempty(Domain)
+    | summarize make_set(Domain, 1000));
+// Fallback when the directory table is empty or missing: domains used by at
+// least MinSenders people (not apps) in internal threads. This fallback
+// also learns guest domains, so review CHECK E when it is in use.
+let MinSenders = 3;
+let LearnedDomains = toscalar(
+    MessageEvents
+    | where Timestamp > ago(30d)
+    | where IsExternalThread == false and SenderType =~ "User"
+    | extend SenderDomain = tolower(tostring(split(SenderEmailAddress, "@")[1]))
+    | where isnotempty(SenderDomain)
+    | summarize Senders = dcount(SenderEmailAddress) by SenderDomain
+    | where Senders >= MinSenders
+    | summarize make_set(SenderDomain, 1000));
+let BaseDomains = iff(array_length(DirectoryDomains) > 0, DirectoryDomains, coalesce(LearnedDomains, dynamic([])));
+let InternalDomains = set_difference(set_union(BaseDomains, ExtraInternalDomains), NeverInternalDomains);
+let MinThreads = 3;
+let QrUrls =
+    MessageUrlInfo
+    | where Timestamp > ago(lookback)
+    | extend UrlLocation = tostring(column_ifexists("UrlLocation", ""))
+    | where UrlLocation =~ "QRCode"
+    | project TeamsMessageId, Url, UrlDomain = tolower(UrlDomain);
+let Msg =
+    MessageEvents
+    | where Timestamp > ago(lookback + 1d)
+    | summarize arg_max(Timestamp, *) by TeamsMessageId
+    | project TeamsMessageId, MsgTime = Timestamp, SenderEmailAddress = tolower(SenderEmailAddress),
+              SenderDisplayName, ThreadId;
+let QrPosts =
+    QrUrls
+    | join kind=inner Msg on TeamsMessageId
+    | extend SenderDomain = tostring(split(SenderEmailAddress, "@")[1])
+    | where SenderDomain in (InternalDomains)
+    | project SenderEmailAddress, SenderDisplayName, MsgTime, ThreadId, TeamsMessageId, UrlDomain, Url;
+QrPosts
+| distinct SenderEmailAddress, WindowStart = MsgTime
+| join kind=inner QrPosts on SenderEmailAddress
+| where MsgTime between (WindowStart .. (WindowStart + burst))
+| summarize Messages = dcount(TeamsMessageId),
+            Threads = dcount(ThreadId),
+            Domains = make_set(UrlDomain, 20),
+            LastSeen = max(MsgTime),
+            SampleUrl = take_any(Url),
+            SenderDisplayName = take_any(SenderDisplayName)
+    by SenderEmailAddress, WindowStart
+| where Threads >= MinThreads
+| summarize arg_max(Threads, *) by SenderEmailAddress, Day = bin(WindowStart, 1d)
+| project SenderEmailAddress, SenderDisplayName, WindowStart, LastSeen, Threads, Messages, Domains, SampleUrl
+| sort by Threads desc, WindowStart desc

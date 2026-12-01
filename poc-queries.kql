@@ -1,0 +1,343 @@
+// =====================================================================
+// Teams QR phishing PoC: helper queries
+// v2, 2026-11-30. Column names match the schema exported from the test
+// tenant on 2026-11-30.
+//
+// These queries find the PoC test rows. They are not part of the hunting
+// pack. Every test QR code in this kit carries the marker "qrpoc" in its
+// URL, so the rows are easy to find and easy to tell apart from real data.
+//
+// Run each block on its own in Advanced hunting.
+// Replace the three placeholder addresses before running P2, P4 and P6.
+// =====================================================================
+
+
+// ===== S1: confirm six columns the schema export did not show =====
+// Expect six rows. A missing row means that column does not exist here.
+union
+  (EmailUrlInfo | getschema | extend TableName = "EmailUrlInfo"),
+  (EntraIdSignInEvents | getschema | extend TableName = "EntraIdSignInEvents")
+| where ColumnName in ("UrlDomain", "UrlLocation", "AccountObjectId", "AccountUpn", "Application", "Country")
+| project TableName, ColumnName, ColumnType
+| sort by TableName asc, ColumnName asc
+
+
+// ===== P0: baseline before sending anything =====
+// Expect: learn.microsoft.com present as a normal link (after step 3 of the
+// guide), example.org absent. If example.org shows up here, Hunt 3 cannot
+// flag it and the result for Hunt 3 is not valid.
+let baseline = 30d;
+union
+  (MessageUrlInfo
+   | where Timestamp > ago(baseline)
+   | extend UrlLocation = tostring(column_ifexists("UrlLocation", ""))
+   | where UrlLocation !~ "QRCode"
+   | extend Source = "Teams"),
+  (EmailUrlInfo
+   | where Timestamp > ago(baseline)
+   | where UrlLocation !~ "QRCode"
+   | extend Source = "Email")
+| extend UrlDomain = tolower(UrlDomain)
+| where UrlDomain has "example.org" or UrlDomain has "learn.microsoft.com"
+| summarize Rows = count(), LastSeen = max(Timestamp) by Source, UrlDomain
+| sort by UrlDomain asc
+
+
+// ===== P1: every PoC row in MessageUrlInfo =====
+// The main result of the PoC. No rows after 48 hours means clean QR URLs
+// are not logged, or the feature has not reached the tenant.
+MessageUrlInfo
+| where Timestamp > ago(3d)
+| where Url has "qrpoc"
+| extend UrlLocation = tostring(column_ifexists("UrlLocation", "COLUMN MISSING")),
+         UrlThreatTypes = tostring(column_ifexists("ThreatTypes", "COLUMN MISSING"))
+| project Timestamp, TeamsMessageId, Url, UrlDomain, UrlLocation, UrlThreatTypes
+| sort by Timestamp asc
+
+
+// ===== P2: every Teams message the test senders sent =====
+// Shows whether a message that holds only a QR image gets a MessageEvents
+// row at all, even when P1 is empty.
+let TestSenders = dynamic(["int-a@yourdomain.com", "ext-s@otherdomain.com"]);   // REPLACE, lower case
+MessageEvents
+| where Timestamp > ago(3d)
+| where tolower(SenderEmailAddress) in (TestSenders)
+| project Timestamp, TeamsMessageId, SenderEmailAddress, SenderDisplayName, SenderType,
+          IsExternalThread, ThreadId, ThreadType, ThreadSubType, GroupName, MessageType, MessageSubtype,
+          ThreatTypes, DeliveryAction, SafetyTip, RecipientCount = array_length(RecipientDetails)
+| sort by Timestamp asc
+
+
+// ===== P3: delay between the message and its QR URL row =====
+// Answers known unknown 3 of the pack: is the MessageUrlInfo timestamp the
+// send time or the scan time?
+MessageUrlInfo
+| where Timestamp > ago(3d)
+| where Url has "qrpoc"
+| project UrlRowTime = Timestamp, TeamsMessageId, Url
+| join kind=leftouter (
+    MessageEvents
+    | where Timestamp > ago(4d)
+    | summarize MsgTime = min(Timestamp) by TeamsMessageId
+  ) on TeamsMessageId
+| extend SecondsBetween = datetime_diff("second", UrlRowTime, MsgTime)
+| project MsgTime, UrlRowTime, SecondsBetween, Url, TeamsMessageId
+| sort by MsgTime asc
+
+
+// ===== P4: sign-ins of the recipient test account =====
+// Use this to confirm the Hunt 6 sign-in was recorded, and to read the
+// values of IsManaged, ErrorCode and IPAddress that Hunt 6 depends on.
+let Recipient = "int-b@yourdomain.com";   // REPLACE
+EntraIdSignInEvents
+| where Timestamp > ago(3d)
+| where AccountUpn =~ Recipient
+| project Timestamp, AccountUpn, ErrorCode, IPAddress, Country, Application, OSPlatform,
+          IsManaged, IsCompliant, UserAgent
+| sort by Timestamp asc
+
+
+// ===== P5: the QR code sent by email =====
+// Email side of Hunt 5.
+EmailUrlInfo
+| where Timestamp > ago(3d)
+| where Url has "qrpoc"
+| project Timestamp, NetworkMessageId, Url, UrlDomain, UrlLocation
+| sort by Timestamp asc
+
+
+// ===== P6: post-delivery actions on the test messages =====
+// Expect no rows. The test URLs are harmless, so ZAP should not act.
+let TestSenders = dynamic(["int-a@yourdomain.com", "ext-s@otherdomain.com"]);   // REPLACE, lower case
+MessagePostDeliveryEvents
+| where Timestamp > ago(3d)
+| where tolower(SenderEmailAddress) in (TestSenders)
+| project Timestamp, TeamsMessageId, Action, ActionType, ActionTrigger, ActionResult,
+          ThreatTypes, LatestDeliveryLocation
+| sort by Timestamp asc
+
+
+// ===== D2: does Safe Links see Teams clicks? =====
+// Data-flow diagnostic. A "Teams" row means Teams links are being clicked
+// by protected users. Checked against documented columns only.
+UrlClickEvents
+| where Timestamp > ago(30d)
+| summarize Clicks = count(), Users = dcount(AccountUpn), LastSeen = max(Timestamp) by Workload
+| sort by Clicks desc
+
+
+// ===== D3: do Teams messages with links exist in the audit trail? =====
+// Data-flow diagnostic. Needs Defender for Cloud Apps with the Microsoft 365
+// connector. Rows here and none in MessageEvents point to a licence or
+// data-flow gap. No rows here is not conclusive.
+// Checked against documented columns only.
+CloudAppEvents
+| where Timestamp > ago(30d)
+| where Application == "Microsoft Teams"
+| where ActionType in ("MessageCreatedHasLink", "MessageSent")
+| summarize Events = count(), Users = dcount(AccountObjectId), LastSeen = max(Timestamp) by ActionType
+| sort by Events desc
+
+
+// ===== B2: QR codes already in real Teams traffic, totals only =====
+// One row, no user names, no URLs. Safe to share from a production tenant.
+// QrMessages above 0 means QR URLs are logged for ordinary messages.
+let lookback = 30d;
+let Qr =
+    MessageUrlInfo
+    | where Timestamp > ago(lookback)
+    | extend UrlLocation = tostring(column_ifexists("UrlLocation", ""))
+    | where UrlLocation =~ "QRCode"
+    | project QrTime = Timestamp, TeamsMessageId, UrlDomain = tolower(UrlDomain);
+let Msg =
+    MessageEvents
+    | where Timestamp > ago(lookback + 1d)
+    | summarize arg_max(Timestamp, *) by TeamsMessageId
+    | project TeamsMessageId, HasMessageEvent = true, IsExternalThread, MsgThreatTypes = ThreatTypes;
+Qr
+| join kind=leftouter Msg on TeamsMessageId
+| summarize QrUrlRows = count(),
+            QrMessages = dcount(TeamsMessageId),
+            QrDomains = dcount(UrlDomain),
+            WithMessageEvent = dcountif(TeamsMessageId, HasMessageEvent == true),
+            ExternalThread = dcountif(TeamsMessageId, IsExternalThread == true),
+            WithVerdict = dcountif(TeamsMessageId, isnotempty(MsgThreatTypes)),
+            FirstSeen = min(QrTime),
+            LastSeen = max(QrTime)
+
+
+// ===== B3: the real QR messages, one row each, no names and no URLs =====
+// OtherUrlRows = 0 means the message held a QR code and no ordinary link,
+// and still got a MessageEvents row. DelaySeconds is the time between the
+// message and its QR URL row.
+let lookback = 30d;
+let QrMsgs =
+    MessageUrlInfo
+    | where Timestamp > ago(lookback)
+    | where UrlLocation =~ "QRCode"
+    | summarize QrTime = min(Timestamp), QrUrls = count() by TeamsMessageId;
+let OtherUrls =
+    MessageUrlInfo
+    | where Timestamp > ago(lookback)
+    | where UrlLocation !~ "QRCode"
+    | summarize OtherUrlRows = count() by TeamsMessageId;
+let Msg =
+    MessageEvents
+    | where Timestamp > ago(lookback + 1d)
+    | summarize MsgTime = min(Timestamp),
+                arg_max(Timestamp, ThreadType, MessageType, MessageSubtype, SenderType, DeliveryAction)
+        by TeamsMessageId;
+QrMsgs
+| join kind=leftouter OtherUrls on TeamsMessageId
+| join kind=leftouter Msg on TeamsMessageId
+| extend OtherUrlRows = coalesce(OtherUrlRows, 0),
+         DelaySeconds = datetime_diff("second", QrTime, MsgTime)
+| project QrTime, MsgTime, DelaySeconds, QrUrls, OtherUrlRows, ThreadType, MessageType, MessageSubtype,
+          SenderType, DeliveryAction
+| sort by QrTime asc
+
+
+// ===== B4: property names inside RecipientDetails =====
+// Returns field names only, no values. Hunts 2 and 6 read
+// RecipientSmtpAddress and RecipientObjectId. Both must be in this list.
+MessageEvents
+| where Timestamp > ago(7d)
+| take 2000
+| mv-expand Recipient = RecipientDetails
+| extend Key = bag_keys(Recipient)
+| mv-expand Key
+| summarize Recipients = count() by Key = tostring(Key)
+| sort by Key asc
+
+
+// ===== B5: what is the ordinary link next to each real QR code? =====
+// Returns flags only, no names and no URLs. Every real QR message also had
+// one ordinary URL row. This shows whether that row is the QR URL again,
+// a Microsoft image host, or an unrelated link the sender typed.
+let lookback = 30d;
+let Qr =
+    MessageUrlInfo
+    | where Timestamp > ago(lookback)
+    | where UrlLocation =~ "QRCode"
+    | project QrTime = Timestamp, TeamsMessageId, QrUrl = tolower(Url), QrDomain = tolower(UrlDomain),
+              GenDelaySeconds = datetime_diff("second", TimeGenerated, Timestamp);
+let Body =
+    MessageUrlInfo
+    | where Timestamp > ago(lookback)
+    | where UrlLocation !~ "QRCode"
+    | project TeamsMessageId, BodyUrl = tolower(Url), BodyDomain = tolower(UrlDomain);
+Qr
+| join kind=leftouter Body on TeamsMessageId
+| extend SameUrl = (QrUrl == BodyUrl),
+         SameDomain = (QrDomain == BodyDomain),
+         BodyIsMicrosoftHost = BodyDomain endswith "skype.com" or BodyDomain endswith "microsoft.com"
+                               or BodyDomain endswith "office.com" or BodyDomain endswith "office.net"
+                               or BodyDomain endswith "sharepoint.com"
+| project QrTime, SameUrl, SameDomain, BodyIsMicrosoftHost, GenDelaySeconds
+| sort by QrTime asc
+
+
+// ===== B6: which Microsoft host is the ordinary link on? =====
+// Returns the host family only, never the full host name or the URL.
+// skype.com points to the pasted image itself. sharepoint.com points to a
+// shared file.
+let lookback = 30d;
+let QrMsgs =
+    MessageUrlInfo
+    | where Timestamp > ago(lookback)
+    | where UrlLocation =~ "QRCode"
+    | project QrTime = Timestamp, TeamsMessageId;
+MessageUrlInfo
+| where Timestamp > ago(lookback)
+| where UrlLocation !~ "QRCode"
+| join kind=inner QrMsgs on TeamsMessageId
+| extend BodyDomain = tolower(UrlDomain)
+| extend HostFamily = case(BodyDomain endswith "skype.com", "skype.com",
+                           BodyDomain endswith "sharepoint.com", "sharepoint.com",
+                           BodyDomain endswith "office.net", "office.net",
+                           BodyDomain endswith "office.com", "office.com",
+                           BodyDomain endswith "microsoft.com", "microsoft.com",
+                           "other")
+| project QrTime, HostFamily
+| sort by QrTime asc
+
+
+// ===== B7: how many Teams messages carry a pasted image link? =====
+// Totals only. Splits ordinary URL rows into the skype.com image host and
+// everything else. The skype.com message count is the number of messages
+// with an image link, which is the fair base for "how rare is a QR code".
+MessageUrlInfo
+| where Timestamp > ago(30d)
+| extend HostFamily = case(UrlLocation =~ "QRCode", "QR code",
+                           tolower(UrlDomain) endswith "skype.com", "skype.com link",
+                           "other link")
+| summarize UrlRows = count(), Messages = dcount(TeamsMessageId) by HostFamily
+| sort by UrlRows desc
+
+
+// ===== B8: why did Hunt 3 return nothing? =====
+// One row per QR domain of the last 14 days, without the domain name.
+// Hunt 3 hides a QR domain when it also appears as an ordinary link.
+// A row with both counts at 0 should have been returned by Hunt 3.
+let lookback = 14d;
+let baseline = 30d;
+let QrDomains =
+    MessageUrlInfo
+    | where Timestamp > ago(lookback)
+    | where UrlLocation =~ "QRCode"
+    | summarize QrMessages = dcount(TeamsMessageId) by UrlDomain = tolower(UrlDomain);
+let TeamsNormal =
+    MessageUrlInfo
+    | where Timestamp > ago(baseline)
+    | where UrlLocation !~ "QRCode"
+    | summarize TeamsNormalRows = count() by UrlDomain = tolower(UrlDomain);
+let EmailNormal =
+    EmailUrlInfo
+    | where Timestamp > ago(baseline)
+    | where UrlLocation !~ "QRCode"
+    | summarize EmailNormalRows = count() by UrlDomain = tolower(UrlDomain);
+QrDomains
+| join kind=leftouter TeamsNormal on UrlDomain
+| join kind=leftouter EmailNormal on UrlDomain
+| project QrMessages, TeamsNormalRows = coalesce(TeamsNormalRows, 0), EmailNormalRows = coalesce(EmailNormalRows, 0)
+| sort by EmailNormalRows asc
+
+
+// ===== B9: who sends Teams messages, by sender type? =====
+// Totals only. Shows the SenderType values and whether each appears in
+// internal or external threads. Used to decide if service senders should
+// count as internal in Hunts 2 and 7.
+MessageEvents
+| where Timestamp > ago(30d)
+| summarize Messages = count(), Senders = dcount(SenderEmailAddress) by SenderType, IsExternalThread
+| sort by Messages desc
+
+
+// ===== B10: sender type per domain in internal threads =====
+// Decides how the pack should tell members from guests. If guests carry
+// their own SenderType value, Hunts 2 and 7 can filter on it and need no
+// domain list at all.
+MessageEvents
+| where Timestamp > ago(30d)
+| where IsExternalThread == false
+| extend SenderDomain = tolower(tostring(split(SenderEmailAddress, "@")[1]))
+| where isnotempty(SenderDomain)
+| summarize Senders = dcount(SenderEmailAddress), Messages = count() by SenderDomain, SenderType
+| sort by Senders desc
+
+
+// ===== B11: which domains do member accounts use? =====
+// Candidate source for "internal domains": the directory itself. Guest
+// accounts carry #EXT# in their sign-in name and are left out. Counts the
+// domains of the sign-in name and of the mail address of every member.
+// Checked against documented IdentityInfo columns only.
+IdentityInfo
+| where Timestamp > ago(14d)
+| where isnotempty(AccountUpn) and AccountUpn !contains "#EXT#"
+| extend UpnDomain = tolower(tostring(split(AccountUpn, "@")[1])),
+         MailDomain = tolower(tostring(split(EmailAddress, "@")[1]))
+| extend Domains = pack_array(UpnDomain, MailDomain)
+| mv-expand Domain = Domains to typeof(string)
+| where isnotempty(Domain)
+| summarize Accounts = dcount(AccountObjectId) by Domain
+| sort by Accounts desc

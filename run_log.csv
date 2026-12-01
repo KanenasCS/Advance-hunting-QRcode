@@ -1,0 +1,11 @@
+test_id,sent_local_time,sender,where,image,how,recipient_saw (normal / blurred / warning),row_in_P1 (yes / no),first_seen_in_P1,UrlLocation_value,ThreatTypes_value,row_in_P2 (yes / no),notes
+BASE,,INT-A,1:1 chat with INT-B,none,plain link https://learn.microsoft.com,,n/a,n/a,n/a,n/a,,
+T1,,EXT-S,1:1 chat with INT-B,qr-T1.png,paste,,,,,,,
+T2,,EXT-S,1:1 chat with INT-B,qr-T2.png,paste,,,,,,,
+T3,,INT-A,1:1 chat with INT-B,qr-T3.png,paste with no text,,,,,,,
+T4,,INT-A,group chat with INT-B,qr-T4.png,paste,,,,,,,
+T5,,INT-A,channel in test team,qr-T5.png,paste,,,,,,,
+T6,,INT-A,1:1 chat with INT-B,qr-T6-embedded.png,paste,,,,,,,
+T7,,INT-A,1:1 chat with INT-B,qr-T7.png,attach as file,,,,,,,
+T8,,External mailbox,email to INT-B,qr-T8.png,inline in body,,see P5,,,,n/a,
+SIGNIN,,INT-B,phone on mobile data,none,sign in at office.com,,n/a,n/a,n/a,n/a,n/a,outcome: success / blocked
